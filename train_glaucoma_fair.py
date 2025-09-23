@@ -30,7 +30,9 @@ class Identity_Info(NamedTuple):
     no_of_classes: int = 2
     no_of_attr: int = 3
 
-device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+#device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+#device = torch.device('cpu')
+device = torch.device("mps")  # Uses Apple GPU
 
 parser = argparse.ArgumentParser(description='PyTorch ImageNet Training')
 
@@ -46,7 +48,7 @@ parser.add_argument('--batch-size', default=256, type=int,
 parser.add_argument('--epochs', default=10, type=int, metavar='N',
                     help='number of total epochs to run')
 #lr 0.05 original
-parser.add_argument('--lr', '--learning-rate', default=0.05, type=float,
+parser.add_argument('--lr', '--learning-rate', default=5e-5, type=float,
                     metavar='LR', help='initial learning rate', dest='lr')
 
 parser.add_argument('--momentum', default=0.9, type=float, metavar='M',
@@ -64,7 +66,7 @@ parser.add_argument('--start-epoch', default=0, type=int)
 parser.add_argument('--pretrained-weights', default='', type=str)
 
 parser.add_argument('--result_dir', default='./results', type=str)
-parser.add_argument('--data_dir', default='./results', type=str)
+parser.add_argument('--data_dir', default='/Users/gloriastucchi/Desktop/dataset', type=str)
 parser.add_argument('--model_type', default='./results', type=str)
 parser.add_argument('--task', default='cls', type=str, help='cls | md | tds')
 parser.add_argument('--image_size', default=224, type=int)
@@ -74,17 +76,29 @@ parser.add_argument('--modality_types', default='rnflt', type=str, help='rnflt|b
 parser.add_argument('--fuse_coef', default=1.0, type=float)
 parser.add_argument('--perf_file', default='', type=str)
 parser.add_argument('--attribute_type', default='race', type=str, help='race|gender')
-
+            
+#def set_random_seed(seed):
+#    torch.manual_seed(seed)
+#    torch.cuda.manual_seed(seed)
+#    torch.cuda.manual_seed_all(seed) # if use multi-GPU
+#    torch.backends.cudnn.deterministic = False
+#    torch.backends.cudnn.benchmark = True
+ #   np.random.seed(seed)
+ #   random.seed(seed)
 
 def set_random_seed(seed):
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed) # if use multi-GPU
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = True
+    # ✅ Set random seed for Python's random module
+    #random.seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-
+    # ✅ Set random seed for NumPy
+    #np.random.seed(seed)
+    
+    # ✅ Set random seed for PyTorch (works for CPU, CUDA, and MPS)
+    #torch.manual_seed(seed)
+    
+    # ✅ Optional: Ensure deterministic behavior (may reduce performance)
+    # torch.use_deterministic_algorithms(True, warn_only=True)
 
 def train(model, criterion, optimizer, scaler, train_dataset_loader, epoch, total_iteration, identity_Info=None):
     global device
@@ -111,10 +125,10 @@ def train(model, criterion, optimizer, scaler, train_dataset_loader, epoch, tota
     for i, (input, target, attr) in enumerate(train_dataset_loader):
         optimizer.zero_grad()
 
-        with torch.cuda.amp.autocast():
+         #with torch.cuda.amp.autocast():
         # NEW CODE (MPS-Compatible)
         # float32 cause float16 does not support completely the operations and i would get some Nan predictions
-        #with torch.autocast(device_type="mps", dtype=torch.float32):
+        with torch.autocast(device_type="mps", dtype=torch.float32):
             input = input.to(device)
             target = target.to(device)
 
@@ -287,18 +301,26 @@ def validation(model, criterion, optimizer, validation_dataset_loader, epoch, re
     eces_by_attr = []
     
     for one_attr in np.unique(attrs).astype(int):
-        preds_by_attr_tmp.append(preds[attrs == one_attr])
-        gts_by_attr_tmp.append(gts[attrs == one_attr])
-        aucs_by_attr.append(auc_score(preds[attrs == one_attr], gts[attrs == one_attr]))
-        print(f'{one_attr}-attr auc: {aucs_by_attr[-1]:.4f}')
+        attr_mask = attrs == one_attr
+        preds_group = preds[attr_mask]
+        gts_group = gts[attr_mask]
+        
+        preds_by_attr_tmp.append(preds_group)
+        gts_by_attr_tmp.append(gts_group)
+        
+        group_auc = auc_score(preds_group, gts_group)
+        group_ece = calculate_ece(gts_group, preds_group)
+        
+        aucs_by_attr.append(group_auc)
+        eces_by_attr.append(group_ece)
+        
+        print(f'Race {one_attr} - AUC: {group_auc:.4f}, ECE: {group_ece:.4f}')
     
-    return loss, acc, cur_auc, preds, gts, attrs, [preds_by_attr_tmp, gts_by_attr_tmp, aucs_by_attr], [acc, dpd, dpr, eod, eor]
+    return loss.item(), acc, cur_auc, preds, gts, attrs, [preds_by_attr_tmp, gts_by_attr_tmp, aucs_by_attr], [acc, dpd, dpr, eod, eor], eces_by_attr
 
 
 if __name__ == '__main__':
     args = parser.parse_args()
-    if os.path.exists(os.path.join(args.result_dir, "best_model.pt")):
-        raise RuntimeError(f"⚠️ Directory {args.result_dir} already contains a best_model.pt! You are probably overwriting an old experiment.")
 
     if args.seed < 0:
         args.seed = int(np.random.randint(10000, size=1)[0])
@@ -404,7 +426,7 @@ if __name__ == '__main__':
     best_ep = 0
     for epoch in range(start_epoch, args.epochs):
         train_loss, train_acc, train_auc, trn_preds, trn_gts, trn_attrs, trn_pred_gt_by_attrs, trn_other_metrics = train(model, criterion, optimizer, scaler, train_dataset_loader, epoch, total_iteration, identity_Info=idt_info)
-        test_loss, test_acc, test_auc, tst_preds, tst_gts, tst_attrs, tst_pred_gt_by_attrs, tst_other_metrics = validation(model, criterion, optimizer, validation_dataset_loader, epoch, identity_Info=idt_info)
+        test_loss, test_acc, test_auc, tst_preds, tst_gts, tst_attrs, tst_pred_gt_by_attrs, tst_other_metrics, tst_eces_by_attr = validation(model, criterion, optimizer, validation_dataset_loader, epoch, identity_Info=idt_info)
         scheduler.step()
 
         trn_acc_groups = []
